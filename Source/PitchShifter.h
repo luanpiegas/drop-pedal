@@ -3,134 +3,218 @@
 #include <juce_dsp/juce_dsp.h>
 #include <juce_audio_basics/juce_audio_basics.h>
 
+#include <cmath>
+#include <vector>
+
 /*
-    Time-domain granular pitch shifter.
+    Phase-vocoder pitch shifter (frequency-domain, duration-preserving).
 
-    Two overlapping read pointers traverse a circular delay buffer. Each pointer
-    advances at `ratio` samples per output sample (ratio = 2^(semitones/12)).
-    A Hann window is applied to each voice; two voices offset by half a grain
-    sum to unity, so the periodic "wrap" discontinuity is masked by a gain null.
+    Per hop H = N/4 we: take an N-point Hann-windowed analysis frame, forward
+    FFT, unwrap per-bin phase advance to get each bin's true instantaneous
+    frequency, scale the spectrum by `ratio` (new bin j inherits magnitude and
+    true-freq from old bin j/ratio), advance each new bin's phase by its new
+    true-freq × H, inverse FFT, Hann-window (synthesis), and overlap-add into a
+    ring. After each frame the oldest H samples (now fully overlapped by all 4
+    contributing frames) are released into an output FIFO; dividing each output
+    sample by the running squared-window weight reconstructs unity gain and
+    handles the startup/shutdown edges cleanly.
 
-    Reading the recent past at a different rate than it was written stretches
-    (or compresses) the waveform, shifting pitch without changing duration.
+    Latency is one analysis frame (N samples). Pitch is exact — no granular
+    warble / octave-reinforcement artifacts.
 */
 class PitchShifter
 {
 public:
-    static constexpr int kGrainSize = 2048;   // power of two
-    static constexpr int kGrainMask = kGrainSize - 1;
-    static constexpr int kNumVoices = 2;
-    static constexpr int kLatencySamples = kGrainSize / 2;
+    static constexpr int kFFTOrder = 11;
+    static constexpr int kFFTSize  = 1 << kFFTOrder;     // 2048
+    static constexpr int kHop      = kFFTSize / 4;       // 512 (75% overlap)
+    static constexpr int kBins      = kFFTSize / 2 + 1;  // 1025
+    static constexpr int kLatencySamples = kFFTSize;    // one frame
 
-    void prepare(double sampleRate, int numChannels, int /*maxBlockSize*/)
+    void prepare(double sampleRate, int numChannels, int maxBlockSize)
     {
-        sr = sampleRate;
+        juce::ignoreUnused(sampleRate);
+        fft = std::make_unique<juce::dsp::FFT>(kFFTOrder);
+
+        window.assign((size_t) kFFTSize, 0.0f);
+        for (int i = 0; i < kFFTSize; ++i)
+            window[(size_t) i] = 0.5f * (1.0f - std::cos(kTwoPi * (float) i / (float) kFFTSize));
+
+        omega.assign((size_t) kBins, 0.0f);
+        for (int k = 0; k < kBins; ++k)
+            omega[(size_t) k] = kTwoPi * (float) k / (float) kFFTSize;
+
         const int ch = juce::jmax(1, numChannels);
-        ringBuffer.resize((size_t) ch, std::vector<float>((size_t) kGrainSize, 0.0f));
-        writePos.assign((size_t) ch, 0);
-        readPos.resize((size_t) ch);
-        for (auto& v : readPos)
+        channels.assign((size_t) ch, ChannelState{});
+        for (auto& c : channels)
         {
-            v[0] = 0.0f;
-            v[1] = (float) (kGrainSize / kNumVoices); // 180 degree window offset
+            c.inputFIFO.clear();
+            c.inputFIFO.reserve((size_t) (kFFTSize + juce::jmax(maxBlockSize, kHop) + kHop));
+            c.outputRing.assign((size_t) kFFTSize, 0.0f);
+            c.weightRing.assign((size_t) kFFTSize, 0.0f);
+            c.writePos = 0;
+            c.outFIFO.clear();
+            c.outFIFO.reserve((size_t) (kFFTSize + maxBlockSize + kHop));
+            c.prevPhi.assign((size_t) kBins, 0.0f);
+            c.prevOutPhi.assign((size_t) kBins, 0.0f);
         }
-        ratioSmoother.reset(sampleRate, 0.02); // 20ms ramp avoids clicks on retune
-        ratioSmoother.setCurrentAndTargetValue(ratio);
-        ratioSmoother.setTargetValue(ratio);
+
+        fftData.assign((size_t) (2 * kFFTSize), 0.0f);
+        oldMag.assign((size_t) kBins, 0.0f);
+        oldTF.assign((size_t) kBins, 0.0f);
+        ratio = 1.0f;
+        targetRatio = 1.0f;
     }
 
     void reset()
     {
-        for (auto& buf : ringBuffer)
-            std::fill(buf.begin(), buf.end(), 0.0f);
-        for (auto& v : readPos)
+        for (auto& c : channels)
         {
-            v[0] = 0.0f;
-            v[1] = (float) (kGrainSize / kNumVoices);
+            c.inputFIFO.clear();
+            std::fill(c.outputRing.begin(), c.outputRing.end(), 0.0f);
+            std::fill(c.weightRing.begin(), c.weightRing.end(), 0.0f);
+            c.writePos = 0;
+            c.outFIFO.clear();
+            std::fill(c.prevPhi.begin(), c.prevPhi.end(), 0.0f);
+            std::fill(c.prevOutPhi.begin(), c.prevOutPhi.end(), 0.0f);
         }
-        std::fill(writePos.begin(), writePos.end(), 0);
+        ratio = 1.0f;
+        targetRatio = 1.0f;
     }
 
     void setSemitones(float semitones)
     {
-        const float newRatio = std::pow(2.0f, semitones / 12.0f);
-        ratioSmoother.setTargetValue(newRatio);
+        targetRatio = std::pow(2.0f, semitones / 12.0f);
     }
 
-    // Processes every channel of `buffer` in place.
     void process(juce::AudioBuffer<float>& buffer)
     {
-        const int numChannels = juce::jmin(buffer.getNumChannels(), (int) ringBuffer.size());
-        const int numSamples = buffer.getNumSamples();
+        const int numChannels = juce::jmin(buffer.getNumChannels(), (int) channels.size());
+        const int numSamples  = buffer.getNumSamples();
 
         for (int ch = 0; ch < numChannels; ++ch)
         {
+            auto& c = channels[(size_t) ch];
             auto* data = buffer.getWritePointer(ch);
-            auto& ring = ringBuffer[(size_t) ch];
-            int wp = writePos[(size_t) ch];
-            auto& rp = readPos[(size_t) ch];
 
-            for (int i = 0; i < numSamples; ++i)
+            // push input
+            c.inputFIFO.insert(c.inputFIFO.end(), data, data + numSamples);
+
+            // process frames
+            while ((int) c.inputFIFO.size() >= kFFTSize)
             {
-                ring[(size_t) wp] = data[i];
-
-                ratio = ratioSmoother.getNextValue();
-
-                float out = 0.0f;
-                for (size_t v = 0; v < (size_t) kNumVoices; ++v)
-                {
-                    const float pos = rp[v];
-                    const float phase = pos * kInvGrain;
-                    const float gain = 0.5f * (1.0f - std::cos(kTwoPi * phase));
-                    out += readCubic(ring, pos) * gain;
-                }
-
-                data[i] = out;
-
-                wp = (wp + 1) & kGrainMask;
-                for (size_t v = 0; v < (size_t) kNumVoices; ++v)
-                {
-                    rp[v] += ratio;
-                    while (rp[v] >= (float) kGrainSize) rp[v] -= (float) kGrainSize;
-                    while (rp[v] < 0.0f)                rp[v] += (float) kGrainSize;
-                }
+                ratio += (targetRatio - ratio) * 0.1f;   // ~per-frame smoothing
+                processFrame(c);
+                c.inputFIFO.erase(c.inputFIFO.begin(), c.inputFIFO.begin() + kHop);
             }
 
-            writePos[(size_t) ch] = wp;
+            // pull output from FIFO (silence if not enough yet — the latency)
+            const int avail = (int) c.outFIFO.size();
+            if (avail >= numSamples)
+            {
+                std::copy(c.outFIFO.begin(), c.outFIFO.begin() + numSamples, data);
+                c.outFIFO.erase(c.outFIFO.begin(), c.outFIFO.begin() + numSamples);
+            }
+            else
+            {
+                // startup transient: pad the missing tail with silence
+                std::copy(c.outFIFO.begin(), c.outFIFO.end(), data);
+                std::fill(data + avail, data + numSamples, 0.0f);
+                c.outFIFO.clear();
+            }
         }
     }
 
-    static int getLatencySamples() noexcept { return kLatencySamples; }
-
 private:
-    static inline float readCubic(const std::vector<float>& ring, float pos)
+    struct ChannelState
     {
-        const int i1 = (int) std::floor(pos);
-        const float frac = pos - (float) i1;
-        const int i0 = (i1 - 1) & kGrainMask;
-        const int i2 = (i1 + 1) & kGrainMask;
-        const int i3 = (i1 + 2) & kGrainMask;
+        std::vector<float> inputFIFO;
+        std::vector<float> outputRing;   // size kFFTSize, overlap-add accumulator
+        std::vector<float> weightRing;   // running sum of window^2
+        int writePos = 0;
+        std::vector<float> outFIFO;      // released, ready-to-read samples
+        std::vector<float> prevPhi;
+        std::vector<float> prevOutPhi;
+    };
 
-        const float y0 = ring[(size_t) i0];
-        const float y1 = ring[(size_t) i1];
-        const float y2 = ring[(size_t) i2];
-        const float y3 = ring[(size_t) i3];
+    void processFrame(ChannelState& c)
+    {
+        // ---- analysis: window + forward FFT (real-only) ----
+        std::fill(fftData.begin(), fftData.end(), 0.0f);
+        for (int i = 0; i < kFFTSize; ++i)
+            fftData[(size_t) i] = c.inputFIFO[(size_t) i] * window[(size_t) i];
 
-        const float c0 = y1;
-        const float c1 = 0.5f * (y2 - y0);
-        const float c2 = y0 - 2.5f * y1 + 2.0f * y2 - 0.5f * y3;
-        const float c3 = 0.5f * (y3 - y0) + 1.5f * (y1 - y2);
-        return (((c3 * frac + c2) * frac + c1) * frac + c0);
+        fft->performRealOnlyForwardTransform(fftData.data(), true);
+
+        for (int k = 0; k < kBins; ++k)
+        {
+            const float re = fftData[(size_t) (2 * k)];
+            const float im = fftData[(size_t) (2 * k + 1)];
+            const float mag = std::sqrt(re * re + im * im);
+            const float phi = std::atan2(im, re);
+
+            float dphi = phi - c.prevPhi[(size_t) k] - omega[(size_t) k] * (float) kHop;
+            dphi -= kTwoPi * std::round(dphi / kTwoPi);     // wrap to [-pi, pi]
+            const float trueFreq = omega[(size_t) k] + dphi / (float) kHop;
+
+            oldMag[(size_t) k] = mag;
+            oldTF[(size_t) k]  = trueFreq;
+            c.prevPhi[(size_t) k] = phi;
+        }
+
+        // ---- scale spectrum by ratio; advance phases ----
+        std::fill(fftData.begin(), fftData.end(), 0.0f);
+        for (int j = 0; j < kBins; ++j)
+        {
+            const float src = (float) j / ratio;
+            int i0 = (int) std::floor(src);
+            float frac = src - (float) i0;
+            if (i0 < 0)         { i0 = 0; frac = 0.0f; }
+            if (i0 > kBins - 1)  { i0 = kBins - 1; frac = 0.0f; }
+            const int i1 = juce::jmin(i0 + 1, kBins - 1);
+
+            const float mag = oldMag[(size_t) i0] * (1.0f - frac) + oldMag[(size_t) i1] * frac;
+            const float tf  = (oldTF[(size_t) i0] * (1.0f - frac) + oldTF[(size_t) i1] * frac) * ratio;
+            const float nphi = c.prevOutPhi[(size_t) j] + tf * (float) kHop;
+            c.prevOutPhi[(size_t) j] = nphi;
+
+            fftData[(size_t) (2 * j)]     = mag * std::cos(nphi);
+            fftData[(size_t) (2 * j + 1)] = mag * std::sin(nphi);
+        }
+
+        // ---- synthesis: inverse FFT + window + overlap-add ----
+        fft->performRealOnlyInverseTransform(fftData.data());
+
+        for (int i = 0; i < kFFTSize; ++i)
+        {
+            const int pos = (c.writePos + i) % kFFTSize;
+            const float w = window[(size_t) i];
+            c.outputRing[(size_t) pos] += fftData[(size_t) i] * w;
+            c.weightRing[(size_t) pos] += w * w;
+        }
+
+        // release the kHop samples now fully overlapped (the oldest kHop behind writePos)
+        for (int i = 0; i < kHop; ++i)
+        {
+            const int pos = (c.writePos + i) % kFFTSize;   // [writePos, writePos+kHop)
+            const float w = c.weightRing[(size_t) pos];
+            float s = c.outputRing[(size_t) pos];
+            // suppress under-overlapped (startup/shutdown) positions where the
+            // running window weight is too small to normalize stably
+            if (w > 0.01f) s /= w; else s = 0.0f;
+            c.outFIFO.push_back(s);
+            c.outputRing[(size_t) pos] = 0.0f;
+            c.weightRing[(size_t) pos] = 0.0f;
+        }
+
+        c.writePos = (c.writePos + kHop) % kFFTSize;
     }
 
-    double sr = 44100.0;
-    std::vector<std::vector<float>> ringBuffer;
-    std::vector<int> writePos;
-    std::vector<std::array<float, kNumVoices>> readPos;
-
-    float ratio = 1.0f;
-    juce::SmoothedValue<float> ratioSmoother;
+    std::unique_ptr<juce::dsp::FFT> fft;
+    std::vector<float> window, omega;
+    std::vector<ChannelState> channels;
+    std::vector<float> fftData, oldMag, oldTF;
+    float ratio = 1.0f, targetRatio = 1.0f;
 
     static constexpr float kTwoPi = 6.28318530718f;
-    static constexpr float kInvGrain = 1.0f / (float) kGrainSize;
 };

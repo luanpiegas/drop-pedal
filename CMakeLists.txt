@@ -40,3 +40,13 @@ target_link_libraries(DropPedal
         juce::juce_recommended_lto_flags
         juce::juce_recommended_warning_flags
 )
+
+juce_add_console_app(PitchTest
+    COMPANY_NAME "LuanAudio"
+    PRODUCT_NAME "PitchTest"
+)
+target_sources(PitchTest PRIVATE tests/test_pv.cpp)
+target_include_directories(PitchTest PRIVATE Source)
+target_link_libraries(PitchTest PRIVATE juce_dsp juce_audio_basics)
+target_compile_definitions(PitchTest PRIVATE
+    JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_DISPLAY_SPLASH_SCREEN=0)

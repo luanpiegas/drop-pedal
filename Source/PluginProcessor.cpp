@@ -74,7 +74,8 @@ void DropPedalAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlo
     lowBandBuffer.setSize(getTotalNumOutputChannels(), samplesPerBlock);
     highBandBuffer.setSize(getTotalNumOutputChannels(), samplesPerBlock);
     dryBuffer.setSize(getTotalNumOutputChannels(), samplesPerBlock);
-    highBandBuffer.setSize(getTotalNumOutputChannels(), samplesPerBlock);
+
+    dryDelay.setDelay((float) PitchShifter::kLatencySamples);
 
     mixSmooth.reset(sampleRate, 0.02);
     mixSmooth.setCurrentAndTargetValue(1.0f);

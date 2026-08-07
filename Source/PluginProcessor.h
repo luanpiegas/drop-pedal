@@ -53,7 +53,7 @@ private:
     PitchShifter highShifter;       // high band (drop mode)
 
     juce::dsp::LinkwitzRileyFilter<float> crossover;
-    juce::dsp::DelayLine<float> dryDelay { PitchShifter::kLatencySamples + 4 };
+    juce::dsp::DelayLine<float> dryDelay { 4096 };
     juce::dsp::Gain<float> outputGain;
     juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> mixSmooth;
 
